@@ -1,0 +1,9 @@
+**Execution Role and Tenant Context for `commit_job_results()`**
+
+The `commit_job_results()` function uses the default `SECURITY INVOKER` execution model — no `SECURITY DEFINER` clause is present or required. It runs with the privileges of the calling role, which for application workloads is `app_role`. The `app_role` role is subject to all RLS policies on tenant-owned tables and must NOT have the `BYPASSRLS` attribute, must not be a superuser, and must not be a table owner; if any of those conditions held, RLS would be silently bypassed and tenant isolation would be broken.
+
+Tenant context is established exclusively through the `app.current_tenant` GUC, which must be set **per transaction** at the beginning of each transaction that accesses tenant data. Application code must use `SET LOCAL app.current_tenant = '<uuid>'` (transaction-scoped) rather than session-level `SET app.current_tenant = '<uuid>'`, as connection pools like PgBouncer or asyncpg would otherwise leak tenant data between different customers' requests. The function receives `p_tenant_id` as an explicit parameter and validates it against `scan_jobs.tenant_id` at lock time (Step 1, line 1298-1303) and against `worker_leases.tenant_id` (Step 2, line 1331-1338), but it does not itself set or read the `app.current_tenant` GUC — that is the caller's responsibility before invoking the function. Do not use `app.tenant_id` or any other GUC name; `app.current_tenant` is the canonical and only documented tenant-context variable.
+
+The `wryaith_maint` role holds the `BYPASSRLS` attribute and is reserved for maintenance operations only. It is a `NOLOGIN` role activated explicitly via `SET ROLE wryaith_maint;` from a maintenance login role; role membership alone does not activate `BYPASSRLS`. `commit_job_results()` is an application function and is not intended to run under `wryaith_maint`.
+
+**Transaction and Finding-Persistence Semantics**

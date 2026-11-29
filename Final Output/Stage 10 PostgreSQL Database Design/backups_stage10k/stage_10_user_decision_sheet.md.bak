@@ -1,0 +1,135 @@
+# Wryaith — Stage 10: User Decision Sheet (PostgreSQL 16 Database Contract)
+
+**Date:** 2026-11-29  
+**Stage:** Stage 10 — PostgreSQL Database Contract Design and Gap Resolution  
+**Baseline Architecture:** `D:\Wryaith New\Final Output\architecture.md` (v2.1, SHA-256 `9D93EFBE2CEF1B60FA8571C3A63486E0B46143BC3F26E374751B8E28B37C6056`)  
+**Companion Report:** [stage_10_database_contract_report.md](file:///D:/Wryaith%20New/Final%20Output/Stage%2010%20PostgreSQL%20Database%20Design/stage_10_database_contract_report.md)
+
+---
+
+## 1. Purpose & Separation of Governance States
+
+This decision sheet records the **`APPROVED`** status of **`S10-01` (Option A, 2026-11-29)** and **`S10-02` (Option A, 2026-11-29)**, and presents the remaining **three `PROPOSED` PostgreSQL 16 database design choices** (`S10-03` through `S10-05`) created in Stage 10 to resolve Stage 9 audit findings `AUD-03` through `AUD-05`.
+
+> [!IMPORTANT]
+> **`S10-01` Option A and `S10-02` Option A are `APPROVED` as design decisions (2026-11-29), while SQL scripts/schema remain `NOT IMPLEMENTED`, Alembic migrations remain `NOT CREATED`, and `PG-01`–`PG-11` runtime tests remain `NOT EXECUTED`.**
+> **`S10-03` through `S10-05` remain `PROPOSED`** and await explicit user sign-off (`S10-03` is prepared for review next). Already-`APPROVED` decisions from Stage 7D / Stage 8 (Section 2) — including transaction-scoped `app.current_tenant` (`DEC-2A`, `architecture.md` §14.1) — are **locked** and require no new approval.
+
+Allowed status labels used in this document: `APPROVED`, `PROPOSED`, `DEFERRED`, `UNRESOLVED`, `UNVERIFIED`, `NOT EXECUTED`.
+
+---
+
+## 2. Already-APPROVED Decisions (Locked Baseline — Do Not Re-Decide)
+
+The following decisions were explicitly `APPROVED` by the user on 29 November 2026 and integrated into `architecture.md` v2.1:
+
+| Decision ID | Decision Summary | Status |
+| :--- | :--- | :--- |
+| `DEC-GAP01` (Option 2) | Multi-stage incremental commit model (`record_stage_result()` + `finalize_job_attempt()`, superseding legacy single-stage `commit_job_results()`) | `APPROVED` |
+| `DEC-2A` (Option A) | PostgreSQL 16 row-level security (RLS) using transaction-scoped `SET LOCAL app.current_tenant` and `NULLIF(current_setting('app.current_tenant', true), '')::uuid` with `FORCE ROW LEVEL SECURITY` across 9 baseline tables *(note: an earlier `app.tenant_id` prompt reference was a corrected prompt inconsistency; `app.current_tenant` remains `APPROVED`)* | `APPROVED` |
+| `DEC-2B` (Profile B) | Scan pipeline stage composition, retry/backoff, and lease recovery profile | `APPROVED` |
+| `DEC-2C` (Option A) | Canonical lifecycle/state model for scan jobs, staging files, and worker leases | `APPROVED` |
+| `DEC-2D` (Option A) | Security & operational baseline (`SECURITY INVOKER` default for PL/pgSQL functions, Issue #6A rules) | `APPROVED` |
+| `DEC-CLAM` (Option A) | ClamAV 1.5 integration and timeout/fallback policy | `APPROVED` |
+| `DEC-WIN` (Option A) | Windows 11 `LocalService` execution and isolation model | `APPROVED` |
+| `DEC-PGSQL` | Mandatory PostgreSQL runtime validation gate (`PG-01` through `PG-11`) prior to production release | `APPROVED` (Gate) / `NOT EXECUTED` (Tests) |
+
+### Explicitly `DEFERRED` Decisions (Remain `DEFERRED` in Stage 10)
+
+| Decision ID | Description | Status |
+| :--- | :--- | :--- |
+| `DEC-XGB-THRESH` | XGBoost classification / escalation threshold tuning (requires offline dataset evaluation) | `DEFERRED` |
+| `DEC-P013` | `SET search_path` hardening on `SECURITY DEFINER` functions (not needed while all V1 functions remain `SECURITY INVOKER`) | `DEFERRED` |
+
+---
+
+## 3. New `PROPOSED` Stage 10 Decisions Requiring User Approval
+
+### Decision `S10-01` (`AUD-01` — HIGH): Canonical DDL & PL/pgSQL Behavioral Contracts
+
+- **Current Status:** **`APPROVED` — Option A (Full Contract Adoption, 2026-11-29)** *(Design `APPROVED` | SQL/Schema `NOT IMPLEMENTED` | Alembic Migrations `NOT CREATED` | `PG-01`–`PG-11` `NOT EXECUTED`)*
+- **Problem Addressed:** `architecture.md` v2.1 introduced `stage_policy`, `scan_attempts`, `model_versions`, `record_stage_result()`, `finalize_job_attempt()`, and `cancel_scan_job()` in prose without complete PostgreSQL 16 DDL, constraints, indexes, RLS policies, or PL/pgSQL behavioral contracts.
+- **Approved Option (Option A — Full Contract Adoption, Stage 10A–10G Corrected Design):**
+  - Adopt the complete PostgreSQL 16 DDL for `stage_policy` (immutable content columns via `BEFORE UPDATE` trigger, mutable `is_active` only, engine allowlist & disjoint-set `CHECK`s, `FOR SHARE` validation at `ACCEPTED`, `accepted_at TIMESTAMPTZ` + `chk_scan_jobs_policy_tuple` + `chk_scan_jobs_policy_at_accepted` + `BEFORE INSERT OR UPDATE` post-acceptance immutability trigger keeping policy fields `NULL` before `ACCEPTED`/pre-acceptance `CANCELLED` while preserving `accepted_at` and the snapshot across post-acceptance `CANCELLED`, `FAILED`, `COMPLETED`, and retries), `scan_attempts` (9th RLS table, `ended_at >= started_at`, single-`IN_PROGRESS` partial unique index), and `model_versions` (64-hex SHA-256 check, `ACTIVE` requires `APPROVED`), plus core table adjustments (`worker_leases.attempt_id`, `scanner_stage_results.attempt_id`, `findings.attempt_id`, `findings.stage_order INTEGER NOT NULL` + `fk_findings_attempt_stage` + `idx_findings_stage_scope`, `upload_chunks`, `staging_files`, `scan_jobs` indexes) and `Issue #16` separate migration paths (fresh install vs. existing historical `scan_jobs`—distinguishing pre-acceptance, proven post-acceptance, and ambiguous `CANCELLED` rows without fabricating data—and historical `findings`/`scanner_stage_results` requiring an explicit operational decision and maintenance window before `SET NOT NULL` or constraint validation).
+  - **Separation from `S10-02`:** `S10-01` covers `findings.attempt_id` and `findings.stage_order` for stage-isolated replay. `findings.stage_result_id` and `uq_stage_results_tenant_stage_composite` remain strictly conditional on separate `S10-02` approval.
+  - Adopt the 5 PL/pgSQL **behavioral contracts** (`record_stage_result()` rejecting duplicate `evidence_id`s in a request with `22023`, performing exhaustive `IS NOT DISTINCT FROM` replay comparison scoped strictly to `(tenant_id, attempt_id, scanner_engine, stage_order)` across all persisted `findings` and `result_data` fields, returning existing `stage_result_id` on exact replay without duplicate inserts, and raising `SQLSTATE 'P0001'` `STAGE_RESULT_CONFLICT` with atomic rollback on conflicting replay; `finalize_job_attempt()`; `cancel_scan_job()`; and per-tenant `p_tenant_id`-scoped `claim_worker_leases()` / `recover_expired_leases()` discovering eligible tenants from the non-RLS `tenants` directory with lifecycle filtering confirmed against canonical `tenants` DDL), all using `SECURITY INVOKER` (default), `app.current_tenant` RLS enforcement, `ROW_COUNT` assertions, and global lock order `scan_jobs -> upload_sessions -> scan_attempts -> worker_leases`.
+- **Alternatives Considered:**
+  - *Option B — Minimal DDL Only (defer PL/pgSQL contracts to application SQLAlchemy code):* Rejected.
+- **Consequences:**
+  - Enables deterministic Alembic migration authoring once remaining Stage 10 decisions are resolved, while `PG-01`–`PG-11` runtime validation remains `NOT EXECUTED`; requires per-tenant worker loop invocation for `claim_worker_leases()` and `recover_expired_leases()`.
+  - **Approval Record:** **`APPROVED` (Option A — 2026-11-29)**
+
+---
+
+### Decision `S10-02` (`AUD-02` — MEDIUM): `findings` Provenance Link to `scanner_stage_results`
+
+- **Current Status:** **`APPROVED` — Option A (Explicit Finding Provenance with Single 5-Column Composite FK, 2026-11-29)** *(Design `APPROVED` | SQL `NOT IMPLEMENTED` | Alembic Migrations `NOT CREATED` | `PG-01`–`PG-11` `NOT EXECUTED`)*
+- **Problem Addressed:** `architecture.md` §12.3 noted that `findings` lacked a direct `stage_result_id` surrogate link to `scanner_stage_results`.
+- **Approved Schema Changes (Option A — 2026-11-29):**
+  - Add `CONSTRAINT uq_stage_results_tenant_stage_composite UNIQUE (tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order)` on `scanner_stage_results` (whose primary key is `stage_result_id`, not `id`).
+  - Add `stage_result_id UUID NOT NULL` on `findings` and replace `S10-01`'s 3-column `fk_findings_attempt_stage` on implementation with the single 5-column composite FK `CONSTRAINT fk_findings_tenant_stage_composite FOREIGN KEY (tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order) REFERENCES scanner_stage_results(tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order) ON DELETE RESTRICT`, populated atomically inside `record_stage_result()` from `v_stage_result_id` (while preserving `fk_findings_tenant_attempt` and `fk_findings_tenant_job`).
+  - On existing DBs (`Issue #16`), `stage_result_id` is added nullable first without fabricating stage results or provenance, enforcing `NOT NULL` and `fk_findings_tenant_stage_composite` only after historical rows are accounted for under an explicit operational decision.
+- **Approval Record:** **`APPROVED` (Option A — 2026-11-29)**
+
+---
+
+### Decision `S10-03` (`AUD-03` — MEDIUM): Remove `DELETED` from `scan_jobs` Lifecycle (`PROPOSED` — Ready for Decision)
+
+- **Current Status:** `PROPOSED` *(Do not approve automatically; user decision requested.)*
+- **Problem Addressed:** `architecture.md` §12.1 (line 290) explicitly flags `DELETED` on `scan_jobs` as `UNSPECIFIED` (no defined transition or `completed_at` rule), whereas `staging_files.status = 'DELETED'` is defined for physical file cleanup. Keeping `'DELETED'` on `scan_jobs` mixes job execution lifecycle with data retention/purge and risks implying deletion of security evidence.
+- **Exact Lifecycle / Status Change (Option A):**
+  - Remove `'DELETED'` from `scan_jobs.lifecycle_state` (and legacy `scan_jobs.status` during deprecation) `CHECK` constraint so `scan_jobs` terminal states are strictly `COMPLETED`, `FAILED`, and `CANCELLED`.
+  - Retain `'DELETED'` exclusively on `staging_files.status` (representing purged staged file bytes).
+  - Represent any future job-record archival/expiry via `retention_policies` (`soft deletion`, `archival`, `retention expiry`, and `physical purge` kept distinct from job-execution states).
+- **Option A — Remove `'DELETED'` from `scan_jobs` (`RECOMMENDED` — `PROPOSED`):**
+  - *Advantages:* Preserves orthogonal 3D outcomes (`lifecycle_state`, `completeness`, `verdict`), protects `findings`, `scan_attempts`, `scanner_stage_results`, `investigations`, and `reports` (`ON DELETE RESTRICT`), keeps `cancel_scan_job()`, `claim_worker_leases()`, `recover_expired_leases()`, and `finalize_job_attempt()` clean, preserves `FORCE RLS` auditability, and causes zero breaking API/SDK/Desktop changes (`CANCELLED` handles user cancellation; `staging_files.status = 'DELETED'` handles file cleanup).
+  - *Disadvantages / Migration Note:* On existing DBs (`Issue #16`), requires inspecting for any historical `scan_jobs` rows with `lifecycle_state = 'DELETED'` and archiving/reclassifying them under an explicit operational decision before validating the tightened `CHECK` constraint.
+- **Option B — Retain `'DELETED'` on `scan_jobs` (`PROPOSED` Alternative):**
+  - *Advantages:* Supports an explicit soft-delete `scan_jobs` API if V1 later requires user-initiated hiding of completed jobs.
+  - *Disadvantages / Risks:* Conflates execution lifecycle with retention/visibility, requires defining new authorization, `deleted_at`/`completed_at` rules, RLS/API/Desktop visibility filters, and `ON DELETE RESTRICT` conflict behavior for `investigations`/`reports`.
+- **Recommendation (`PROPOSED`):** **Option A**. Smallest robust design that protects security evidence and avoids inventing unrequested V1 soft-delete semantics.
+- **Unresolved Risk:** Existing pre-V1 databases (if any) containing historical `scan_jobs` rows with `lifecycle_state = 'DELETED'` require an operational reclassification/archival decision prior to constraint validation.
+- **User Decision Needed:** `[ ] Approve Option A` / `[ ] Prefer Option B` / `[ ] Defer`
+
+---
+
+### Decision `S10-04` (`AUD-04` — MEDIUM): Supporting V1 Tables DDL & RLS Expansion (9 -> 16 Tables)
+
+- **Current Status:** `PROPOSED`
+- **Problem Addressed:** PRD §15.1 and `architecture.md` reference supporting V1 entities (`users`, `roles`, `api_keys`, `devices`, `investigations`, `reports`, `audit_events`) without PostgreSQL DDL or RLS specifications, and `batches` (`architecture.md` §13.1 line 364) lacked explicit RLS coverage.
+- **Recommended Option (Option A — Adopt Full DDL for 7 Supporting Tables + `FORCE RLS` on 16 Tenant Tables):**
+  - Define DDL for `users`, `roles` (global system catalog without `tenant_id`, no RLS, `SELECT`-only for `wryaith_app_user`), `api_keys` (hashed `key_hash` only), `devices`, `investigations` (`ON DELETE RESTRICT`), `reports` (`ON DELETE RESTRICT`), and `audit_events` (append-only).
+  - Expand `ENABLE` + `FORCE ROW LEVEL SECURITY` (`app.current_tenant`) from the **9** `APPROVED` baseline tables to **16** tenant-scoped tables (adding `batches` + 6 new tenant-scoped tables: `users`, `api_keys`, `devices`, `investigations`, `reports`, `audit_events`; excluding global `roles`, `stage_policy`, `model_versions`, and root `tenants`).
+- **Alternatives Considered:**
+  - *Option B — Defer Supporting Tables to V2 / Ad-Hoc Migrations:* Leaves V1 authentication (`api_keys`, `users`, `roles`), device registration, investigations, reports, and `audit_events` uncontracted and risks inconsistent RLS coverage.
+- **Consequences:**
+  - Full V1 schema completeness and uniform tenant isolation across all 16 tenant-owned tables.
+  - **User Decision Needed:** `[ ] Approve Option A` / `[ ] Request Modifications`
+
+---
+
+### Decision `S10-05` (`AUD-05` — LOW): Scanner Outcome vs. Persisted Stage Status Mapping
+
+- **Current Status:** `PROPOSED`
+- **Problem Addressed:** `architecture.md` `§10.1` (line 228) mapped `TIMEOUT` → `status = 'FAILED'`, conflicting with `§14.3` (line 412) which mapped `'ERROR'/'TIMEOUT'` → `'FAILED'/'TIMED_OUT'`.
+- **Recommended Option (Option A — Explicit Outcome-to-Status Mapping):**
+  - Preserve **scanner-reported outcome** in JSONB `result_data->>'outcome'` (`'SUCCESS'`, `'ERROR'`, `'TIMEOUT'`) and **persisted scanner-stage status** in `scanner_stage_results.status` (`'COMPLETED'`, `'FAILED'`, `'TIMED_OUT'`, plus lifecycle states `'PENDING'`, `'RUNNING'`, `'SKIPPED'`, `'UNAVAILABLE'`, `'CANCELLED'`).
+  - Standardize the mapping across `record_stage_result()`, `finalize_job_attempt()`, `CHECK` constraints, and `architecture.md` `§10.1`/`§14.3`: `'SUCCESS'` → `'COMPLETED'`, `'ERROR'` → `'FAILED'`, `'TIMEOUT'` → `'TIMED_OUT'`, with both `'FAILED'` and `'TIMED_OUT'` treated as stage failures (never `BENIGN` or `COMPLETE` when `REQUIRED`).
+- **Alternatives Considered:**
+  - *Option B — Map Both `'ERROR'` and `'TIMEOUT'` to `'FAILED'`:* Loses timeout observability in `scanner_stage_results.status`.
+- **Consequences:**
+  - Single unambiguous mapping between raw scanner outcomes and persisted database stage statuses.
+  - **User Decision Needed:** `[ ] Approve Option A` / `[ ] Prefer Option B`
+
+---
+
+## 4. Summary Approval Checklist
+
+| Item | Summary | Recommended Option | Status | User Sign-Off |
+| :--- | :--- | :--- | :--- | :--- |
+| `S10-01` | `AUD-01` Canonical DDL & 5 PL/pgSQL Behavioral Contracts | Option A | **`APPROVED`** (Design, 2026-11-29) / `NOT IMPLEMENTED` | Approved Option A (2026-11-29) |
+| `S10-02` | `AUD-02` `findings.stage_result_id` (`NOT NULL`, 5-column composite FK `fk_findings_tenant_stage_composite` `ON DELETE RESTRICT`) | Option A | **`APPROVED`** (Design, 2026-11-29) / `NOT IMPLEMENTED` | Approved Option A (2026-11-29) |
+| `S10-03` | `AUD-03` Remove `'DELETED'` from `scan_jobs` | Option A | `PROPOSED` | `[ ] Approve A / [ ] Prefer B / [ ] Defer` |
+| `S10-04` | `AUD-04` Supporting Tables DDL & 16-Table RLS | Option A | `PROPOSED` | `[ ] Approve / [ ] Reject` |
+| `S10-05` | `AUD-05` Scanner Outcome (`SUCCESS`/`ERROR`/`TIMEOUT`) → DB Status (`COMPLETED`/`FAILED`/`TIMED_OUT`) | Option A | `PROPOSED` | `[ ] Approve / [ ] Reject` |
+

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==84.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wryaith"
+version = "0.1.0"
+description = "Wryaith Cybersecurity Platform — V1 Modular Monolith"
+readme = "README.md"
+requires-python = "==3.12.10"
+dependencies = [
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
+    "pydantic==2.14.4",
+    "sqlalchemy==2.0.58",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.4.2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+

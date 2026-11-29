@@ -1,0 +1,16 @@
+# Wryaith — Architecture Correction Log (Second-Stage Audit)
+
+**Date:** 29 November 2026  
+**Target File:** [architecture.md](file:///D:/Wryaith%20New/Final%20Output/architecture.md)  
+**Pre-Edit Backup:** [architecture.pre_stage2_backup.md](file:///D:/Wryaith%20New/Final%20Output/Second%20Stage%20Audit/architecture.pre_stage2_backup.md)  
+**Pre-Edit SHA-256:** `8398726A0526A09A6D467DACEA5BF2B3447827C98FC076698754BF0664311C99`
+
+---
+
+| Change ID | Finding / Issue | Previous Behavior or Wording | Corrected Behavior or Wording | Reason | Supporting Evidence | Approved Decisions Affected? | Runtime Testing Required? |
+|---|---|---|---|---|---|---|---|
+| **CHG-01** | Stage 2 Review / Issue #2, #3 | `§12.1` and `§12.2` listed `SUSPICIOUS` and `DELETED` without noting `SUSPICIOUS` has no SQL path and `scan_jobs` `DELETED` has no transition rule. | Explicitly noted `SUSPICIOUS` has no SQL assignment path in `commit_job_results()` (implementation gap pending Detection Policy Layer) and `DELETED` transition/timestamp semantics on `scan_jobs` remain `UNSPECIFIED`. | Prevent readers from assuming `SUSPICIOUS` or `scan_jobs.DELETED` are implemented in SQL. | `Previous architecture files.md` lines 1558, 1614, 2422, 2444; `architecture_audit_report.md` Issue #3. | **No** (Preserves all approved decisions) | Yes (when implemented) |
+| **CHG-02** | Stage 2 Review / Issue #6A | `§12.3` heading `(**APPROVED Issue #6A Rules**)` covered both approved Issue #6A rules and `PROPOSED` Structure A envelope fields (`outcome`, `execution_id`, `stage_order`), omitting the unresolved `findings` traceability note. | Separated `PROPOSED` Structure A envelope fields from `APPROVED` Issue #6A rules (`provenance.emitted_at`, Structure B, `p_findings`), and restored the note that `execution_id` and `stage_order` persistence on `findings` is `UNRESOLVED`. | Enforce strict separation between `APPROVED`, `PROPOSED`, and `UNRESOLVED` per Rule 4 & P-031. | `All knowledge and decision records.md` §8.2–8.4; `Previous architecture files.md` §8.6.2, §8.6.6–8.6.7 (lines 1875, 1887, 1908, 1914). | **No** (Protects Issue #6A boundary) | Yes (contract & SQL tests) |
+| **CHG-03** | Stage 2 Review / `NEW-08` | `§13.1` listed `batches` as a supporting table without noting its `tenant_id` or RLS status. | Added explicit note that `batches` carries `tenant_id` (`UNIQUE (tenant_id, batch_id)`) and is `PROPOSED` for RLS evaluation alongside future PRD §15.1 tables, while keeping the 8 `APPROVED` RLS tables distinct. | Eliminate potential multi-tenant isolation blind spot on `batches`. | `Previous architecture files.md` lines 642–653; `All knowledge and decision records.md` §7. | **No** (8 approved tables preserved) | Yes (PG 16 RLS tests) |
+| **CHG-04** | `NEW-03` / Stage 2 Review | `§14.3` bullet 3 stated "extract `scan_duration_ms` instead of hardcoding `60000`" without specifying `start_time`/`end_time` derivation. | Clarified `PROPOSED` derivation: `end_time = v_current_time`, `start_time = v_current_time - (scan_duration_ms || ' milliseconds')::interval`, `execution_time_ms = scan_duration_ms`. | Make the `NEW-03` fix unambiguous for implementation. | `Previous architecture files.md` lines 761–763, 1364–1366, 1716. | **No** | Yes (PG 16 function test) |
+

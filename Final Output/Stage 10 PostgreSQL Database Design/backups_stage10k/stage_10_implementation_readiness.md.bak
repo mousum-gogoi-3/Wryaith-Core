@@ -1,0 +1,73 @@
+# Wryaith — Stage 10: PostgreSQL Database Implementation Readiness Assessment
+
+**Date:** 2026-11-29  
+**Stage:** Stage 10 — PostgreSQL Database Contract Design and Gap Resolution  
+**Baseline Architecture:** `D:\Wryaith New\Final Output\architecture.md` (v2.1, SHA-256 `9D93EFBE2CEF1B60FA8571C3A63486E0B46143BC3F26E374751B8E28B37C6056`)  
+**Companion Documents:**
+- [stage_10_database_contract_report.md](file:///D:/Wryaith%20New/Final%20Output/Stage%2010%20PostgreSQL%20Database%20Design/stage_10_database_contract_report.md)
+- [stage_10_user_decision_sheet.md](file:///D:/Wryaith%20New/Final%20Output/Stage%2010%20PostgreSQL%20Database%20Design/stage_10_user_decision_sheet.md)
+
+---
+
+## 1. Executive Readiness Verdict
+
+**Overall Database Implementation Status:** **`PROPOSED` — NOT YET CLEARED FOR MIGRATION EXECUTION**
+
+Stage 10 has translated all PostgreSQL 16 architectural requirements and Stage 9 audit findings (`AUD-01` through `AUD-07`) into concrete, implementation-grade DDL and PL/pgSQL contracts. **`S10-01` (Option A) and `S10-02` (Option A) are `APPROVED` as design decisions (2026-11-29)**, while SQL/schema remain **`NOT IMPLEMENTED`**, Alembic migrations remain **`NOT CREATED`**, and `PG-01`–`PG-11` remain **`NOT EXECUTED`**. **Database implementation (SQL DDL execution, Alembic migrations, and PL/pgSQL deployment) MUST NOT begin** until:
+1. The user explicitly decides the remaining three `PROPOSED` Stage 10 decisions (`S10-03` through `S10-05`, starting with `S10-03`) in [stage_10_user_decision_sheet.md](file:///D:/Wryaith%20New/Final%20Output/Stage%2010%20PostgreSQL%20Database%20Design/stage_10_user_decision_sheet.md).
+2. Those approved contracts are integrated into `architecture.md` (or a designated Stage 11 migration-authoring baseline).
+3. The mandatory PostgreSQL runtime validation suite (`PG-01` through `PG-11`, currently `NOT EXECUTED`) is executed against a live PostgreSQL 16 instance after migrations are generated.
+
+---
+
+## 2. Readiness Breakdown by Category
+
+### 2.1 Fully Specified & `APPROVED` in Baseline (`architecture.md` v2.1)
+
+These foundational rules and decisions are `APPROVED` and do not require re-approval:
+- **Multi-Stage Persistence Model (`DEC-GAP01` Option 2):** Incremental `record_stage_result()` + `finalize_job_attempt()` replacing legacy single-stage `commit_job_results()`.
+- **Tenant Isolation Mechanism (`DEC-2A` Option A):** PostgreSQL 16 RLS with `FORCE ROW LEVEL SECURITY` and transaction-scoped `SET LOCAL app.current_tenant` (`NULLIF(current_setting('app.current_tenant', true), '')::uuid`) across the **9** `APPROVED` baseline tables. *(An earlier `app.tenant_id` reference in the Stage 10 prompt is recorded as a corrected prompt inconsistency.)*
+- **Security Posture (`DEC-2D` Option A):** `SECURITY INVOKER` default for PL/pgSQL functions; Issue #6A operational rules.
+- **Core 10-Table Baseline Structure:** `tenants`, `batches`, `scan_jobs`, `upload_sessions`, `staging_files`, `scanner_stage_results`, `findings`, `worker_leases`, `outbox_events`, `retention_policies` (subject to the `PROPOSED` Stage 10 refinements below).
+
+### 2.2 Specified in Stage 10 (`PROPOSED` — Awaiting User Approval)
+
+These items are **technically complete at the specification level** in `stage_10_database_contract_report.md`, but remain `PROPOSED` until user sign-off:
+- **`S10-01` (`AUD-01`):** Complete PostgreSQL 16 DDL for `stage_policy` (immutable content columns, mutable `is_active` only, engine allowlist & disjoint-set `CHECK`s, catalog FK from `scan_jobs`, `accepted_at TIMESTAMPTZ` + `chk_scan_jobs_policy_tuple` + `chk_scan_jobs_policy_at_accepted` + `BEFORE INSERT OR UPDATE` post-acceptance immutability trigger keeping policy fields `NULL` before `ACCEPTED`/pre-acceptance `CANCELLED` and preserved across post-acceptance `CANCELLED`, `FAILED`, `COMPLETED`, and retries), `scan_attempts`, and `model_versions`; core table adjustments (`attempt_id` FKs + `findings.stage_order INTEGER NOT NULL` / `fk_findings_attempt_stage` — `stage_result_id` remains separated under `S10-02`); `Issue #16` three-path migration rules (fresh install vs. existing historical `scan_jobs`—distinguishing pre-acceptance, proven post-acceptance, and ambiguous `CANCELLED` rows without fabrication—and historical `findings`/`scanner_stage_results` requiring an explicit operational decision and maintenance window before `SET NOT NULL` or constraint validation); and 5 PL/pgSQL **behavioral contracts** (`record_stage_result()` with `22023` duplicate-`evidence_id` check, exhaustive `IS NOT DISTINCT FROM` `result_data` + `findings` replay comparison scoped by `(tenant_id, attempt_id, scanner_engine, stage_order)`, and `SQLSTATE 'P0001'` `STAGE_RESULT_CONFLICT` with atomic rollback on conflicting replay; `finalize_job_attempt()`; `cancel_scan_job()`; and per-tenant `p_tenant_id`-scoped `claim_worker_leases()` / `recover_expired_leases()` discovering tenants via non-RLS `tenants` under `SECURITY INVOKER` + `FORCE RLS`, with lifecycle filtering confirmed against canonical `tenants` DDL) with global lock order `scan_jobs -> upload_sessions -> scan_attempts -> worker_leases`. **Status: `APPROVED` (Design Decision, Option A, 2026-11-29) | `NOT IMPLEMENTED` | `NOT CREATED` | `NOT EXECUTED`.**
+- **`S10-02` (`AUD-02`):** `findings.stage_result_id UUID NOT NULL` with `uq_stage_results_tenant_stage_composite UNIQUE (tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order)` on `scanner_stage_results` and single 5-column composite FK `fk_findings_tenant_stage_composite FOREIGN KEY (tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order) REFERENCES scanner_stage_results(tenant_id, stage_result_id, attempt_id, scanner_engine, stage_order) ON DELETE RESTRICT` (replacing `fk_findings_attempt_stage` on implementation, eliminating split-target risk, and keeping `Issue #16` nullable-first migration safety), populated atomically in `record_stage_result()`. **Status: `APPROVED` (Design Decision, Option A, 2026-11-29) | `NOT IMPLEMENTED` | `NOT CREATED` | `NOT EXECUTED`.**
+- **`S10-03` (`AUD-03`):** Removal of `'DELETED'` from `scan_jobs.lifecycle_state` (and legacy `status` during deprecation) `CHECK` constraint, reserving `'DELETED'` solely for `staging_files.status` and governing future job-record expiry/archival via `retention_policies` (`Issue #16` check for any historical `'DELETED'` `scan_jobs` rows prior to constraint validation). **Status: `READY FOR S10-03 APPROVAL` (`PROPOSED`).**
+- **`S10-04` (`AUD-04`):** Complete DDL for supporting V1 tables (`users`, `roles` global non-RLS, `api_keys` with hashed `key_hash`, `devices`, `investigations` with `ON DELETE RESTRICT`, `reports` with `ON DELETE RESTRICT`, `audit_events` append-only) and expansion of `FORCE ROW LEVEL SECURITY` from **9** (`APPROVED`) to **16** tenant-scoped tables (adding `batches` + 6 new tenant tables).
+- **`S10-05` (`AUD-05`):** Explicit mapping from scanner-reported outcome (`result_data->>'outcome'`: `'SUCCESS'`/`'ERROR'`/`'TIMEOUT'`) to persisted `scanner_stage_results.status` (`'COMPLETED'`/`'FAILED'`/`'TIMED_OUT'`), treating both `'FAILED'` and `'TIMED_OUT'` as stage failures in `finalize_job_attempt()`.
+
+### 2.3 Explicitly `DEFERRED` (Must Not Block Initial Schema Migration)
+
+| Item | Reason for Deferral | Status |
+| :--- | :--- | :--- |
+| `DEC-XGB-THRESH` | XGBoost classification/escalation thresholds depend on V1 offline dataset training & evaluation. | `DEFERRED` |
+| `DEC-P013` | `SET search_path` hardening on `SECURITY DEFINER` functions is not triggered while all V1 functions use `SECURITY INVOKER`. | `DEFERRED` |
+
+### 2.4 Runtime & Environment Validation (`NOT EXECUTED`)
+
+All runtime verification remains `NOT EXECUTED` because Stage 10 is strictly a documentation and contract-design stage:
+- **PostgreSQL 16 Validation Suite (`PG-01`–`PG-11`):** RLS cross-tenant isolation, `FORCE ROW LEVEL SECURITY` under non-superuser roles, multi-stage commit atomicity, deadlock freedom under global lock order, lease expiry recovery, and `cancel_scan_job()` race handling.
+- **External Platform Validations:** ClamAV 1.5 daemon integration (`DEC-CLAM`), Windows 11 `LocalService` execution (`DEC-WIN`), and XGBoost offline evaluation/benchmarks.
+
+---
+
+## 3. Pre-Implementation Gate Checklist
+
+Before starting Alembic migration authoring or database provisioning:
+
+1. **[ ] User Sign-Off:** `S10-01` and `S10-02` (Option A) are **`APPROVED`** (2026-11-29); obtain explicit user decisions on `S10-03` through `S10-05` in `stage_10_user_decision_sheet.md`.
+2. **[ ] Architecture Sync:** Integrate approved Stage 10 contracts into `Final Output\architecture.md` (if required by governance before code generation).
+3. **[ ] Non-Superuser App Role Check:** Ensure target PostgreSQL 16 provisioning creates a non-superuser application role (without `BYPASSRLS`) so `FORCE ROW LEVEL SECURITY` is enforced at runtime.
+4. **[ ] Alembic Migration Generation:** Translate approved DDL and PL/pgSQL contracts into ordered, reversible Alembic revisions.
+5. **[ ] Execute `PG-01`–`PG-11`:** Run the full PostgreSQL 16 test suite against the migrated schema and verify zero failures before clearing the database layer for application integration.
+
+---
+
+## 4. Conclusion
+
+Can database implementation begin safely right now? **No — `S10-01` and `S10-02` (Option A) are `APPROVED` as design decisions, but `S10-03` through `S10-05` remain `PROPOSED` awaiting user decision.**  
+Once the user decides `S10-03` through `S10-05` in `stage_10_user_decision_sheet.md`, the PostgreSQL 16 database contract will be ready for controlled Alembic migration authoring and `PG-01`–`PG-11` runtime verification.
+

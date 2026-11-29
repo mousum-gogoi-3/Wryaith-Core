@@ -1,0 +1,152 @@
+# Wryaith — Stage 10 PostgreSQL 16 Database Contract Design & Gap Resolution
+
+**Date:** 29 November 2026  
+**Status:** **PROPOSED DESIGN SPECIFICATION — NOT IMPLEMENTED — NOT EXECUTED**  
+**Primary Authority:** [architecture.md](file:///D:/Wryaith%20New/Final%20Output/architecture.md) (v2.1) & [stage_9_final_architecture_audit_report.md](file:///D:/Wryaith%20New/Final%20Output/Stage%209%20Independent%20Architecture%20Audit/stage_9_final_architecture_audit_report.md)
+
+> [!IMPORTANT]
+> **Tenant Context Escalation (`app.current_tenant` vs. `app.tenant_id`):** Stage 10 instructions referenced `app.tenant_id`, which conflicts with the **APPROVED** project decision (`All knowledge and decision records.md` §7/§14, `Problem Register` P-008, `architecture.md` §14.1) requiring **`app.current_tenant`**. Per the non-silent conflict rule, all RLS policies below preserve **`app.current_tenant`** and escalate this conflict for confirmation.
+
+---
+
+## 1. Canonical Database Baseline Inventory
+
+| Category | Objects | Status | Notes |
+|---|---|---|---|
+| **Existing Approved Core Tables (8 + 2)** | `tenants`, `batches`, `scan_jobs`, `findings`, `scanner_stage_results`, `upload_sessions`, `upload_chunks`, `staging_files`, `worker_leases`, `scan_results_cache` | **APPROVED** (Design) / **NOT EXECUTED** | Require `NEW-05` (`'RESTORED'`), `NEW-07` (`lifecycle_state` indexes), Issue #20 (`ON DELETE SET NULL (staging_id)`), and `DEC-2A`/`DEC-2B` columns. |
+| **Prose-Only Approved Additions** | `scan_attempts`, `stage_policy` (on `scan_jobs` + policy table), `model_versions`, `record_stage_result()`, `finalize_job_attempt()`, `cancel_scan_job()` | **APPROVED** (Behavior) / **PROPOSED** (SQL DDL/Signatures) | Specified in `architecture.md` v2.1 prose; canonical SQL defined in §2–§3 below (`AUD-01`). |
+| **Superseded / Conflicting Legacy Objects** | Single-stage `commit_job_results()`, `claim_worker_leases()` (`error_message` bug `NEW-01`), `recover_expired_leases()` (`RETURN` bug `NEW-02`) | **SUPERSEDED** / **CORRECTED (PROPOSED)** | `commit_job_results()` is **SUPERSEDED** as primary V1 persistence; `claim_worker_leases()` & `recover_expired_leases()` updated in §3. |
+| **Incomplete / Missing DDL (`AUD-04`)** | `api_keys`, `users`, `roles`, `devices`, `investigations`, `reports`, `audit_events` | **PROPOSED** | Required by PRD §15.1; DDL & RLS expansion proposed in §6. |
+| **Safe to Implement Without New Approval** | `NEW-01..07`, Issue #20 FK fixes, `scan_attempts`, `record_stage_result()`, `finalize_job_attempt()`, `cancel_scan_job()` | **APPROVED** (Direction) / **NOT EXECUTED** | Once SQL contracts in §2–§3 are reviewed; `PG-01..11` gate remains **`NOT EXECUTED`**. |
+
+---
+
+## 2. `AUD-01` — Proposed PostgreSQL 16 Table Contracts (`PROPOSED` — `NOT EXECUTED`)
+
+### 2.1 `stage_policy` (Versioned Policy Catalog — `DEC-2B` `APPROVED` / DDL `PROPOSED`)
+```sql
+CREATE TABLE stage_policy (
+    policy_id        UUID NOT NULL DEFAULT gen_random_uuid(),
+    policy_version   INTEGER NOT NULL CHECK (policy_version > 0),
+    policy_name      TEXT NOT NULL,
+    required_engines TEXT[] NOT NULL,
+    optional_engines TEXT[] NOT NULL DEFAULT '{}',
+    disabled_engines TEXT[] NOT NULL DEFAULT '{}',
+    is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (policy_id, policy_version),
+    CONSTRAINT chk_stage_policy_nonempty_req CHECK (cardinality(required_engines) >= 1)
+);
+```
+- **Job Snapshot (`scan_jobs` addition):** `stage_policy_id UUID`, `stage_policy_version INTEGER`, `stage_policy JSONB NOT NULL` (snapshotted at `ACCEPTED` so retries retain the exact policy).
+
+### 2.2 `scan_attempts` (`DEC-2A` `APPROVED` / DDL `PROPOSED` — 9th RLS Table)
+```sql
+CREATE TABLE scan_attempts (
+    attempt_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id      UUID NOT NULL REFERENCES tenants(tenant_id),
+    job_id         UUID NOT NULL,
+    attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+    status         TEXT NOT NULL DEFAULT 'IN_PROGRESS'
+                       CHECK (status IN ('IN_PROGRESS', 'COMPLETED', 'FAILED', 'ABANDONED', 'CANCELLED')),
+    started_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    ended_at       TIMESTAMPTZ,
+    CONSTRAINT uq_scan_attempts_job_num UNIQUE (job_id, attempt_number),
+    CONSTRAINT uq_scan_attempts_tenant_attempt UNIQUE (tenant_id, attempt_id),
+    CONSTRAINT fk_scan_attempts_tenant_job
+        FOREIGN KEY (tenant_id, job_id) REFERENCES scan_jobs(tenant_id, job_id) ON DELETE CASCADE
+);
+ALTER TABLE scan_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scan_attempts FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON scan_attempts FOR ALL
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant', true), '')::uuid);
+```
+
+### 2.3 `model_versions` (`DEC-XGB` `APPROVED` / DDL `PROPOSED`)
+```sql
+CREATE TABLE model_versions (
+    model_version_id       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    model_name             TEXT NOT NULL,
+    model_version          TEXT NOT NULL,
+    feature_schema_version TEXT NOT NULL,
+    training_dataset       TEXT NOT NULL,
+    dataset_provenance     JSONB NOT NULL CHECK (jsonb_typeof(dataset_provenance) = 'object'),
+    evaluation_metrics     JSONB NOT NULL CHECK (jsonb_typeof(evaluation_metrics) = 'object'),
+    artifact_path          TEXT NOT NULL,
+    artifact_sha256        TEXT NOT NULL CHECK (LENGTH(artifact_sha256) = 64),
+    approval_status        TEXT NOT NULL DEFAULT 'PENDING' CHECK (approval_status IN ('PENDING', 'APPROVED', 'REJECTED', 'RETIRED')),
+    deployment_status      TEXT NOT NULL DEFAULT 'INACTIVE' CHECK (deployment_status IN ('INACTIVE', 'ACTIVE', 'ROLLED_BACK')),
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT uq_model_name_ver UNIQUE (model_name, model_version)
+);
+CREATE UNIQUE INDEX idx_model_versions_one_active ON model_versions(model_name) WHERE deployment_status = 'ACTIVE';
+```
+
+### 2.4 Core Table Adjustments (`PROPOSED` — `NOT EXECUTED`)
+- `worker_leases`: add `attempt_id UUID NOT NULL` with `FOREIGN KEY (tenant_id, attempt_id) REFERENCES scan_attempts(tenant_id, attempt_id)`.
+- `scanner_stage_results`: add `attempt_id UUID NOT NULL` (`FOREIGN KEY (tenant_id, attempt_id) REFERENCES scan_attempts(tenant_id, attempt_id)`), `UNIQUE (attempt_id, scanner_engine, stage_order)`, extend `status CHECK` to `('PENDING','RUNNING','COMPLETED','FAILED','TIMED_OUT','SKIPPED','UNAVAILABLE','CANCELLED')`, remove invalid single-column `REFERENCES staging_files(staging_id)`, and fix `fk_stage_results_staging` to `ON DELETE SET NULL (staging_id)`.
+- `findings`: add `attempt_id UUID NOT NULL` (`FOREIGN KEY (tenant_id, attempt_id) REFERENCES scan_attempts(tenant_id, attempt_id)`), add `stage_result_id UUID` (`AUD-02`), and fix `fk_findings_staging` to `ON DELETE SET NULL (staging_id)`.
+- `upload_chunks`: remove redundant single-column `REFERENCES upload_sessions(session_id)`.
+- `staging_files`: add `'RESTORED'` to `status CHECK`.
+- `scan_jobs`: add `idx_scan_jobs_tenant_lifecycle ON scan_jobs(tenant_id, lifecycle_state)` and `idx_scan_jobs_idem_lifecycle ON scan_jobs(tenant_id, idempotency_key) WHERE lifecycle_state IN ('SUBMITTED','UPLOADING','ACCEPTED','QUEUED')`.
+
+---
+
+## 3. `AUD-01` — PL/pgSQL Function Contracts (`PROPOSED` — `NOT EXECUTED`)
+
+All 5 functions use PostgreSQL's default **`SECURITY INVOKER`** (Issue #6A / P-012) and omit `search_path` (`DEC-P013` `DEFERRED`). All multi-table functions enforce the global lock order: **`scan_jobs → upload_sessions → scan_attempts → worker_leases`**.
+
+| Function | Exact Proposed Signature & Return | Lock Order & Ownership / Fencing Checks | Validation, State Transitions & Transaction Rules | Tables Read / Modified |
+|---|---|---|---|---|
+| **`record_stage_result()`** | `(p_job_id uuid, p_tenant_id uuid, p_attempt_id uuid, p_lease_id uuid, p_worker_id text, p_lease_version bigint, p_scanner_engine text, p_stage_order integer, p_results_data jsonb, p_findings jsonb, p_staging_id uuid DEFAULT NULL) RETURNS uuid` (`stage_result_id`) | Locks `scan_jobs` (`IN_PROGRESS`, `tenant_id = p_tenant_id`) → `scan_attempts` (`p_attempt_id`, `status = 'IN_PROGRESS'`) → `worker_leases` (`p_lease_id`, `attempt_id = p_attempt_id`, `lease_status = 'ACTIVE'`, `lease_version = p_lease_version`, `worker_id = p_worker_id`, `lease_expiry > clock_timestamp()`). | Validates Structure A object, `provenance.emitted_at` explicit TZ (no `NOW()`), `p_scanner_engine` allowlist (`clamav`, `yara`, `xgboost`, `lightgbm`, `isolation_forest`; reject `qwen3`), `outcome IN ('SUCCESS','ERROR','TIMEOUT')`, `p_findings` JSONB array (reject SQL `NULL`/`null`/non-array) + Structure B fields (`confidence` `[0,1]`, `file_offset`/`bytes_affected >= 0`, `detection_data` object). Inserts `scanner_stage_results` (`ON CONFLICT (attempt_id, scanner_engine, stage_order) DO NOTHING` or returns existing ID) + `findings` (`emitted_at` → `discovered_at`, `stage_result_id`). **Does NOT release lease or finalize job.** Errors roll back caller txn. | Reads `scan_jobs`, `scan_attempts`, `worker_leases`, `staging_files`; Writes `scanner_stage_results`, `findings`. |
+| **`finalize_job_attempt()`** | `(p_job_id uuid, p_tenant_id uuid, p_attempt_id uuid, p_lease_id uuid, p_worker_id text, p_lease_version bigint) RETURNS TABLE(lifecycle_state text, completeness text, verdict text)` | Locks `scan_jobs` (`IN_PROGRESS`, `tenant_id = p_tenant_id`) → `scan_attempts` (`p_attempt_id`, `status = 'IN_PROGRESS'`) → `worker_leases` (`ACTIVE`, `attempt_id = p_attempt_id`, `lease_version`, `worker_id`, `lease_expiry > clock_timestamp()`). | Checks `v_has_high_or_critical` across **all** attempts for `job_id`. Evaluates `completeness` over **current** `p_attempt_id` against `scan_jobs.stage_policy`: all `REQUIRED` stages must be `'COMPLETED'` with `result_data->'provenance'->>'input_hash' = scan_jobs.file_hash` and `outcome = 'SUCCESS'` before `BENIGN`; `OPTIONAL` failures do not block `COMPLETE`. Updates `scan_attempts` (`COMPLETED`/`FAILED`, `ended_at = v_now`), `scan_jobs` (`COMPLETED`/`FAILED`, `completed_at = v_now`, `ROW_COUNT = 1`), and `worker_leases` (`RELEASED`, asserting **`ROW_COUNT = 1`**). | Reads `scan_jobs`, `scan_attempts`, `worker_leases`, `scanner_stage_results`, `findings`; Writes `scan_attempts`, `scan_jobs`, `worker_leases`. |
+| **`cancel_scan_job()`** | `(p_job_id uuid, p_tenant_id uuid, p_reason text DEFAULT NULL) RETURNS TABLE(lifecycle_state text, completeness text, verdict text)` | Locks `scan_jobs` → `upload_sessions` (if `SUBMITTED`/`UPLOADING`) → `scan_attempts` → `worker_leases` (if `IN_PROGRESS`/`RETRY_PENDING`). | Rejects (`409`/exception) if `COMPLETED`/`FAILED` (idempotent if already `CANCELLED`); never overwrites `completed_at`. `SUBMITTED`/`UPLOADING` cancels `upload_sessions` + sets `CANCELLED`/`NOT_APPLICABLE`/`UNKNOWN`. `ACCEPTED`/`QUEUED` sets `CANCELLED`/`NOT_APPLICABLE`/`UNKNOWN`. `IN_PROGRESS`/`RETRY_PENDING` sets `CANCELLED`/`PARTIAL`, preserves `MALICIOUS` if confirmed findings exist (else `UNKNOWN`), marks attempt `CANCELLED` + lease `RECLAIMED`. | Reads/Writes `scan_jobs`, `upload_sessions`, `scan_attempts`, `worker_leases`; Reads `findings`. |
+| **`claim_worker_leases()`** | `(num_jobs integer DEFAULT 1, p_worker_id text DEFAULT NULL, p_worker_node text DEFAULT NULL, lease_duration interval DEFAULT INTERVAL '5 minutes') RETURNS SETOF worker_leases` | Selects `QUEUED`/`RETRY_PENDING` without `ACTIVE` lease (`FOR UPDATE OF j SKIP LOCKED`), updates `scan_jobs` (`IN_PROGRESS`, `completed_at = NULL`), inserts **new** `scan_attempts` (`attempt_number = retry_count + 1`), inserts `worker_leases` (**without** nonexistent `error_message` `NEW-01`; `timestamptz` `NEW-04`). | `num_jobs >= 1`, non-null worker params. Atomic per-job claim; `unique_active_lease_idx` prevents dual `ACTIVE` leases. | Reads/Writes `scan_jobs`, `scan_attempts`, `worker_leases`. |
+| **`recover_expired_leases()`** | `(p_max_retries integer DEFAULT 3) RETURNS SETOF text` | Locks `scan_jobs` (`FOR UPDATE OF j SKIP LOCKED`) → `scan_attempts` → `worker_leases` where `lifecycle_state = 'IN_PROGRESS'`, `lease_status = 'ACTIVE'`, `lease_expiry < clock_timestamp()`. | Re-checks state/expiry post-lock; marks lease `RECLAIMED`, closes open attempt `ABANDONED` (`ended_at = v_now`, never overwrites finalized attempts), updates `scan_jobs` (`RETRY_PENDING` + `retry_count + 1` + `completed_at = NULL` if retries remain; else `FAILED`/`PARTIAL`, preserving `MALICIOUS` if findings exist, `completed_at = v_now`). Uses **`RETURN NEXT`** (`NEW-02`). | Reads/Writes `scan_jobs`, `scan_attempts`, `worker_leases`; Reads `findings`. |
+
+---
+
+## 4. `AUD-02` — Finding-to-Stage-Result Traceability (`PROPOSED`)
+
+- **Comparison:**
+  - *Option A (`RECOMMENDED`):* Add `stage_result_id UUID REFERENCES scanner_stage_results(stage_result_id) ON DELETE RESTRICT` (plus composite tenant safety or `attempt_id`) on `findings`, and optionally keep `execution_id` in `detection_data`.
+  - *Option B:* Add `execution_id UUID` column on both tables.
+  - *Option C:* Store only in `detection_data` JSONB (no FK integrity).
+- **Recommendation (`PROPOSED`):** **Option A (`stage_result_id UUID NOT NULL` FK on `findings`)**. Provides relational referential integrity, exact O(1) join to `scanner_stage_results` across retries, zero JSONB-scan overhead, and full compatibility with `scan_attempts`. Requires user approval to add the column.
+
+---
+
+## 5. `AUD-03` — `scan_jobs.DELETED` Lifecycle Ambiguity (`PROPOSED`)
+
+- **Comparison:**
+  - *Option A (`RECOMMENDED`):* Remove `'DELETED'` from `scan_jobs.lifecycle_state` CHECK constraint (retaining `'DELETED'` on `staging_files.status` for physical file cleanup).
+  - *Option B:* Retain `'DELETED'` on `scan_jobs` with a new soft-delete API and retention transition.
+- **Recommendation (`PROPOSED`):** **Option A**. Deleting a staged file must **never** imply deleting or mutating the historical `scan_jobs` audit record or its `findings`; `scan_jobs` terminal states remain `COMPLETED`, `FAILED`, `CANCELLED`. Requires user approval.
+
+---
+
+## 6. `AUD-04` — Supporting V1 Tables & RLS Expansion (`PROPOSED` — `NOT EXECUTED`)
+
+Adding RLS to these 7 new tenant-scoped tables (plus `batches`) **expands** the RLS-protected set from **9** (`8 + scan_attempts`) to **17** tables (`roles` is global/system-scoped or tenant-scoped per RBAC design). **This RLS expansion requires explicit user approval.**
+
+| Table | Purpose & Key Columns (`PROPOSED`) | PK / FKs / Constraints / Indexes | Tenant & RLS / Security Notes |
+|---|---|---|---|
+| **`users`** | Tenant users (`user_id PK`, `tenant_id FK`, `email`, `password_hash`, `is_active`, `created_at`) | `UNIQUE (tenant_id, email)`, `UNIQUE (tenant_id, user_id)` | `FORCE RLS` (`app.current_tenant`); Argon2/bcrypt hash only. |
+| **`roles`** | RBAC roles (`role_id PK`, `name UNIQUE`, `permissions JSONB`) | Global catalog (`SELECT` only for `wryaith_app_user`). | No `tenant_id` (system role definitions). |
+| **`api_keys`** | SDK/API auth (`key_id PK`, `tenant_id FK`, `user_id`, `key_prefix`, `key_hash CHAR(64) UNIQUE`, `scopes TEXT[]`, `expires_at`, `revoked_at`, `created_at`) | Composite FK `(tenant_id, user_id)` → `users`; `CHECK (expires_at IS NULL OR expires_at > created_at)` | **Never** store plaintext keys (`key_hash` = SHA-256/HMAC); lookup by `key_hash`; `FORCE RLS`. |
+| **`devices`** | Windows Desktop endpoints (`device_id PK`, `tenant_id FK`, `device_name`, `cert_fingerprint`, `cert_expires_at`, `status`, `last_seen_at`) | `UNIQUE (tenant_id, device_id)` | Preserves Windows CNG key isolation (GUI never sees private key); `FORCE RLS`. |
+| **`investigations`** | AI/Analyst investigations (`investigation_id PK`, `tenant_id FK`, `job_id`, `attempt_id`, `status`, `qwen3_result JSONB`, `verdict_recommendation`, `created_at`, `closed_at`) | Composite FK `(tenant_id, job_id)` → `scan_jobs` **`ON DELETE RESTRICT`** (never cascade-delete evidence!) | `verdict_recommendation` advisory only (`SUSPICIOUS`/`BENIGN`/`UNKNOWN`); `FORCE RLS`. |
+| **`reports`** | Generated reports (`report_id PK`, `tenant_id FK`, `job_id`, `investigation_id`, `format`, `storage_path`, `created_at`) | Composite FKs to `scan_jobs` (`ON DELETE RESTRICT`) & `investigations` | `FORCE RLS`; `storage_path` server-generated UUID. |
+| **`audit_events`** | Security & response audit trail (`event_id PK`, `tenant_id FK`, `actor_id`, `actor_type`, `action`, `target_type`, `target_id`, `metadata JSONB`, `created_at`) | Index `(tenant_id, created_at DESC)` | Append-only (`INSERT`/`SELECT` for `wryaith_app_user`, no `UPDATE`/`DELETE`); `FORCE RLS`. |
+| **`batches`** | Existing batch grouping (`batch_id PK`, `tenant_id FK`, `name`, `total_files`, `status`, `created_at`, `completed_at`) | `UNIQUE (tenant_id, batch_id)`; **no** max file-count or batch-size ceiling (100 MiB per-file policy preserved) | Add `ENABLE` + `FORCE ROW LEVEL SECURITY` (`tenant_isolation` policy). |
+
+---
+
+## 7. `AUD-05`, `AUD-06`, `AUD-07` & Cross-Section Consistency
+
+- **`AUD-05` (`PROPOSED`):** Standardize `scanner_stage_results.status` across `architecture.md` `§10.1` and `§14.3`: map `outcome = 'ERROR'` → `'FAILED'` and `outcome = 'TIMEOUT'` → `'TIMED_OUT'`, with `finalize_job_attempt()` treating both `'FAILED'` and `'TIMED_OUT'` as stage failures.
+- **`AUD-06` (`PROPOSED` / `DEC-XGB-THRESH` `DEFERRED`):** Future Detection Policy Layer reads `findings.detection_data->>'raw_score'` / `confidence_score` and writes `findings.classification` + `scan_jobs.verdict = 'SUSPICIOUS'` without altering `raw_score` separation.
+- **`AUD-07`:** Archive-bomb bounds (`§10.4`), URL SSRF (`§10.5`), and JWT quarantine restoration (`§15.3`) block only their respective modules, **not** the core database contract.
+- **Cross-Section Consistency:** Global lock order `scan_jobs → upload_sessions → scan_attempts → worker_leases` is deadlock-free across all 5 functions. Only remaining conflict: prompt's `app.tenant_id` vs. approved **`app.current_tenant`** (escalated above).
+
